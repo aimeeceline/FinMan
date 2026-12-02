@@ -132,12 +132,11 @@ public class DailyIntelligenceControllerTest {
         LocalDate targetDate = LocalDate.of(2026, 11, 20);
         DailyDigest mockDigest = new DailyDigest(targetDate, "Tổng hợp lại", "[]", "[]");
 
-        DailyDigestResponse mockResponse = new DailyDigestResponse();
-        mockResponse.setDigestDate(targetDate);
-        mockResponse.setAiMacroSummary("Tổng hợp lại");
+        sampleResponse.setDigestDate(targetDate);
+        sampleResponse.setAiMacroSummary("Tổng hợp lại");
 
         when(dailyDigestScheduler.triggerManualCompilation(eq(targetDate))).thenReturn(mockDigest);
-        when(dailyIntelligenceService.convertToResponse(eq(mockDigest))).thenReturn(mockResponse);
+        when(dailyIntelligenceService.getAggregatedDailyIntelligence(eq(targetDate), any())).thenReturn(sampleResponse);
 
         mockMvc.perform(post("/api/v1/daily-intelligence/recompile")
                         .param("date", "2026-11-20")

@@ -51,12 +51,12 @@ public class DailyDigestSchedulerTest {
         LocalDate specificDate = LocalDate.of(2026, 12, 1);
         DailyDigest mockDigest = new DailyDigest(specificDate, "Tóm tắt ngày 1/12", "[]", "[]");
 
-        when(dailyIntelligenceService.compileDailyDigest(eq(specificDate))).thenReturn(mockDigest);
+        when(dailyIntelligenceService.forceCompileDailyDigest(eq(specificDate))).thenReturn(mockDigest);
 
         DailyDigest result = scheduler.triggerManualCompilation(specificDate);
 
         assertThat(result).isNotNull();
         assertThat(result.getDigestDate()).isEqualTo(specificDate);
-        verify(dailyIntelligenceService, times(1)).compileDailyDigest(eq(specificDate));
+        verify(dailyIntelligenceService, times(1)).forceCompileDailyDigest(eq(specificDate));
     }
 }

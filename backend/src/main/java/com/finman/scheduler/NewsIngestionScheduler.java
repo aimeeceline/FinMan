@@ -4,6 +4,7 @@ import com.finman.service.news.NewsCollectorService;
 import com.finman.service.news.NewsService;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.context.event.ApplicationReadyEvent;
 import org.springframework.context.event.EventListener;
 import org.springframework.scheduling.annotation.Scheduled;
@@ -21,6 +22,9 @@ public class NewsIngestionScheduler {
     private final NewsService newsService;
     private final AtomicBoolean isRunning = new AtomicBoolean(false);
 
+    @Value("${news.crawler.startup-seed-enabled:true}")
+    private boolean startupSeedEnabled = true;
+
     public NewsIngestionScheduler(NewsCollectorService newsCollectorService, NewsService newsService) {
         this.newsCollectorService = newsCollectorService;
         this.newsService = newsService;
@@ -31,6 +35,9 @@ public class NewsIngestionScheduler {
      */
     @EventListener(ApplicationReadyEvent.class)
     public void onApplicationReady() {
+        if (!startupSeedEnabled) {
+            return;
+        }
         log.info("NewsIngestionScheduler: FinMan đã khởi động sẵn sàng. Bắt đầu tiến trình cập nhật tin tức đầu tiên...");
         CompletableFuture.runAsync(() -> {
             try {

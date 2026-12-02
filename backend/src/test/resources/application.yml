@@ -36,3 +36,18 @@ gemini:
   api-key: test-key
   model: gemini-2.5-flash
   base-url: https://generativelanguage.googleapis.com/v1beta
+
+market:
+  api:
+    enabled: false
+    allow-mock-fallback: false
+  scheduler:
+    startup-seed-enabled: false
+
+news:
+  crawler:
+    startup-seed-enabled: false
+
+intelligence:
+  daily-digest:
+    startup-seed-enabled: false

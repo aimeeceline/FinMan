@@ -22,6 +22,7 @@ import com.finman.repository.NewsSourceRepository;
 import com.finman.repository.NewsSummaryRepository;
 import com.finman.repository.TransactionRepository;
 import com.finman.repository.UserRepository;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -67,6 +68,12 @@ class HybridContextBuilderTest {
 
     @Autowired
     private NewsSummaryRepository newsSummaryRepository;
+
+    @BeforeEach
+    void cleanNewsState() {
+        newsSummaryRepository.deleteAll();
+        newsArticleRepository.deleteAll();
+    }
 
     private User createTestUser(String email, String fullName) {
         User user = new User(email, "hashed_password", fullName);

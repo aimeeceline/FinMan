@@ -178,5 +178,25 @@ public class MarketDataServiceTest {
         int eodTotal = marketDataScheduler.runScheduledEodSync();
         assertThat(eodTotal).isEqualTo(0);
     }
+
+    @Test
+    @DisplayName("Kiểm tra bước giá HOSE theo khoảng giá, biên độ theo sàn và chặn mock fallback mặc định")
+    void testHoseTickSizeBandsAndNoMockFallbackByDefault() {
+        MarketApiClient realClient = new MarketApiClient();
+
+        // Bước giá HOSE: < 10k -> 10đ; 10k-49.95k -> 50đ; >= 50k -> 100đ
+        assertThat(realClient.roundToTickSize(9_506L, "HOSE")).isEqualTo(9_510L);
+        assertThat(realClient.roundToTickSize(28_430L, "HOSE")).isEqualTo(28_450L);
+        assertThat(realClient.roundToTickSize(138_540L, "HOSE")).isEqualTo(138_500L);
+
+        // Biên độ theo sàn
+        assertThat(realClient.getPriceBandPercent("HOSE")).isEqualTo(0.07);
+        assertThat(realClient.getPriceBandPercent("HNX")).isEqualTo(0.10);
+        assertThat(realClient.getPriceBandPercent("UPCOM")).isEqualTo(0.15);
+
+        // Mặc định allowMockFallback = false -> không sinh dữ liệu giả khi không kết nối được API ngoài
+        assertThat(realClient.isAllowMockFallback()).isFalse();
+        assertThat(realClient.fetchStockQuotes(List.of("FPT"))).isEmpty();
+    }
 }
 

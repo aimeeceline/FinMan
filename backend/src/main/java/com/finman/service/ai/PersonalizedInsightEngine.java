@@ -26,7 +26,9 @@ import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.core.io.ClassPathResource;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionTemplate;
 
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
@@ -62,6 +64,9 @@ public class PersonalizedInsightEngine {
 
     private final String personalizedInsightsPromptTemplate;
     private final String financialAssistantV2PromptTemplate;
+
+    @Autowired(required = false)
+    private PlatformTransactionManager transactionManager;
 
     @Autowired
     public PersonalizedInsightEngine(
@@ -167,14 +172,14 @@ public class PersonalizedInsightEngine {
     /**
      * Tổng hợp nhận định tài chính cá nhân hóa đa nguồn:
      * Đối chiếu số dư ví 5 nhóm và chi tiêu nội bộ với các tin tức vĩ mô mới nhất.
+     * Không đặt @Transactional bao trùm lời gọi Gemini API để tránh giữ kết nối CSDL khi AI phản hồi chậm.
      */
-    @Transactional(readOnly = true)
     public PersonalizedInsightResponse generatePersonalizedInsights(Long userId, String customTopic) {
         if (userId == null) {
             throw new IllegalArgumentException("userId không được để trống");
         }
 
-        // 1. Lấy ngữ cảnh lai (Multi-tenant an toàn tuyệt đối)
+        // 1. Lấy ngữ cảnh lai cô lập theo userId
         String queryTopic = (customTopic != null && !customTopic.trim().isEmpty())
                 ? customTopic.trim()
                 : "lãi suất lạm phát thị trường tài chính";
@@ -191,12 +196,15 @@ public class PersonalizedInsightEngine {
         long liquidAssets = cash + bank;
         long monthlySpent = context.getBudgetContext().getTotalSpent();
         long monthlyBudget = context.getBudgetContext().getTotalBudgetAmount();
-        long effectiveMonthlyExpense = monthlySpent > 0 ? monthlySpent : (monthlyBudget > 0 ? monthlyBudget : 0L);
+        // Tránh thổi phồng số tháng dự phòng vào đầu tháng khi chi tiêu lũy kế còn thấp hơn nhiều so với hạn mức tháng
+        long effectiveMonthlyExpense = (monthlyBudget > 0 && monthlySpent < monthlyBudget / 2)
+                ? monthlyBudget
+                : (monthlySpent > 0 ? monthlySpent : (monthlyBudget > 0 ? monthlyBudget : 0L));
 
         double runwayMonths = calculateEmergencyRunwayMonths(liquidAssets, effectiveMonthlyExpense);
         String runwayAssessment = assessEmergencyRunway(runwayMonths);
 
-        // 3. Xây dựng khối tính toán toán học xác thực (Deterministic Math Baseline)
+        // 3. Xây dựng khối tính toán số học xác định (Deterministic Math Baseline)
         long depositDeltaAnnual = calculateDepositAnnualYieldDelta(bank, 1.0);
         long depositDeltaMonthly = calculateDepositMonthlyYieldDelta(bank, 1.0);
         long inflationDeltaMonthly = calculateMonthlyInflationExpenseDelta(effectiveMonthlyExpense, 5.0);
@@ -218,7 +226,7 @@ public class PersonalizedInsightEngine {
                     formatMoney(credit), formatMoney(creditPenaltyEstimate)));
         }
 
-        // 4. Nếu Gemini khả dụng, gọi AI với Structured Prompt JSON Mode
+        // 4. Nếu Gemini khả dụng, gọi AI ngoài transaction với Structured Prompt JSON Mode
         if (geminiConfig.hasApiKey() && personalizedInsightsPromptTemplate != null && !personalizedInsightsPromptTemplate.isEmpty()) {
             try {
                 String prompt = buildPersonalizedInsightsPrompt(context, mathBaseline.toString());
@@ -229,11 +237,11 @@ public class PersonalizedInsightEngine {
                     return parsedResponse;
                 }
             } catch (Exception e) {
-                log.warn("Gọi Gemini Personalized Insights thất bại: {}. Kích hoạt Fallback Deterministic Engine an toàn.", e.getMessage());
+                log.warn("Gọi Gemini Personalized Insights thất bại: {}. Kích hoạt Fallback Deterministic Engine.", e.getMessage());
             }
         }
 
-        // 5. Fallback Deterministic Engine chuẩn xác 100% khi offline hoặc parse lỗi
+        // 5. Fallback Deterministic Engine khi offline hoặc parse lỗi
         return buildDeterministicFallbackResponse(context, totalNetWorth, liquidAssets, bank, effectiveMonthlyExpense,
                 runwayMonths, runwayAssessment, depositDeltaAnnual, depositDeltaMonthly, inflationDeltaMonthly);
     }
@@ -315,12 +323,9 @@ public class PersonalizedInsightEngine {
             HybridFinancialContext context) {
         res.setNetWorthVnd(totalNetWorth);
         res.setLiquidAssetsVnd(liquidAssets);
-        if (res.getCashRunwayMonths() == null || res.getCashRunwayMonths() <= 0.0) {
-            res.setCashRunwayMonths(runwayMonths);
-        }
-        if (res.getRunwayAssessment() == null || res.getRunwayAssessment().isBlank()) {
-            res.setRunwayAssessment(runwayAssessment);
-        }
+        // Luôn ghi đè chỉ số số học trọng yếu từ Backend deterministic engine để tránh sai số từ LLM
+        res.setCashRunwayMonths(runwayMonths);
+        res.setRunwayAssessment(runwayAssessment);
         if (res.getDisclaimer() == null || res.getDisclaimer().isBlank()) {
             res.setDisclaimer(STANDARD_DISCLAIMER);
         }
@@ -498,12 +503,10 @@ public class PersonalizedInsightEngine {
 
     /**
      * Phương thức điều phối đàm thoại v2:
-     * - Quản lý phiên hội thoại `AiConversation` với Multi-tenant isolation.
-     * - Gom ngữ cảnh lai nội bộ + tin tức vĩ ngoại vi có phòng vệ Prompt Injection.
-     * - Bóc tách và liên kết các nguồn trích dẫn bằng `CitationProcessor`.
-     * - Lưu vết tin nhắn người dùng và trợ lý vào CSDL.
+     * - Quản lý phiên hội thoại `AiConversation` cô lập theo userId.
+     * - Tách lời gọi Gemini API ra ngoài transaction DB để không giữ kết nối HikariCP.
+     * - Lọc đầu vào người dùng & tin tức bên ngoài, ánh xạ trích dẫn bằng `CitationProcessor`.
      */
-    @Transactional
     public AiMessageResponse askPersonalizedAssistant(Long userId, Long conversationId, String userMessage) {
         if (userId == null) {
             throw new IllegalArgumentException("userId không được để trống");
@@ -512,10 +515,47 @@ public class PersonalizedInsightEngine {
             throw new IllegalArgumentException("Nội dung tin nhắn không được để trống");
         }
 
+        // Bước 1 & 2 (trong transaction ngắn): tìm/tạo phiên hội thoại & lưu tin nhắn USER
+        AiConversation conversation = runInTransaction(() -> prepareConversationAndSaveUserMessage(userId, conversationId, userMessage));
+
+        // Bước 3: Gom ngữ cảnh lai (read-only)
+        HybridFinancialContext hybridContext = hybridContextBuilder.buildHybridContext(userId, userMessage);
+
+        // Bước 4 (NGOÀI transaction DB): Xây dựng prompt (có lọc userMessage) và gọi Gemini
+        String aiResponseText;
+        String rawPrompt = "";
+        if (geminiConfig.hasApiKey() && financialAssistantV2PromptTemplate != null && !financialAssistantV2PromptTemplate.isEmpty()) {
+            try {
+                String sanitizedUserMessage = citationProcessor.sanitizeUserInput(userMessage);
+                rawPrompt = buildAssistantV2Prompt(hybridContext, conversation, sanitizedUserMessage);
+                aiResponseText = geminiClient.generateContent(rawPrompt, false);
+            } catch (Exception e) {
+                log.warn("Gọi Gemini Assistant v2 thất bại: {}. Dùng fallback phản hồi trực quan.", e.getMessage());
+                aiResponseText = generateAssistantFallbackResponse(hybridContext, userMessage);
+            }
+        } else {
+            aiResponseText = generateAssistantFallbackResponse(hybridContext, userMessage);
+        }
+
+        // Bước 5, 6 & 7 (trong transaction ngắn): lưu tin nhắn ASSISTANT, ánh xạ trích dẫn & cập nhật conversation
+        final String finalResponseText = aiResponseText;
+        final String finalRawPrompt = rawPrompt;
+        return runInTransaction(() -> saveAssistantMessageAndCitations(
+                conversation.getId(), userId, userMessage, finalResponseText, finalRawPrompt, hybridContext));
+    }
+
+    private <T> T runInTransaction(java.util.function.Supplier<T> action) {
+        if (transactionManager != null) {
+            TransactionTemplate txTemplate = new TransactionTemplate(transactionManager);
+            return txTemplate.execute(status -> action.get());
+        }
+        return action.get();
+    }
+
+    private AiConversation prepareConversationAndSaveUserMessage(Long userId, Long conversationId, String userMessage) {
         User user = userRepository.findById(userId)
                 .orElseThrow(() -> new ResourceNotFoundException("Người dùng", "id", userId));
 
-        // 1. Tìm hoặc tạo phiên hội thoại
         AiConversation conversation;
         if (conversationId != null) {
             conversation = conversationRepository.findByIdAndUserId(conversationId, userId)
@@ -529,32 +569,23 @@ public class PersonalizedInsightEngine {
             conversation = conversationRepository.save(conversation);
         }
 
-        // 2. Lưu tin nhắn người dùng (Role USER)
         AiMessage userMsgEntity = new AiMessage();
         userMsgEntity.setConversation(conversation);
         userMsgEntity.setRole(AiMessageRole.USER);
         userMsgEntity.setContent(userMessage.trim());
         messageRepository.save(userMsgEntity);
+        return conversation;
+    }
 
-        // 3. Gom ngữ cảnh lai
-        HybridFinancialContext hybridContext = hybridContextBuilder.buildHybridContext(userId, userMessage);
+    private AiMessageResponse saveAssistantMessageAndCitations(Long conversationId,
+                                                               Long userId,
+                                                               String userMessage,
+                                                               String aiResponseText,
+                                                               String rawPrompt,
+                                                               HybridFinancialContext hybridContext) {
+        AiConversation conversation = conversationRepository.findByIdAndUserId(conversationId, userId)
+                .orElseThrow(() -> new ResourceNotFoundException("Phiên hội thoại", "id", conversationId));
 
-        // 4. Xây dựng prompt và gọi Gemini
-        String aiResponseText;
-        String rawPrompt = "";
-        if (geminiConfig.hasApiKey() && financialAssistantV2PromptTemplate != null && !financialAssistantV2PromptTemplate.isEmpty()) {
-            try {
-                rawPrompt = buildAssistantV2Prompt(hybridContext, conversation, userMessage);
-                aiResponseText = geminiClient.generateContent(rawPrompt, false);
-            } catch (Exception e) {
-                log.warn("Gọi Gemini Assistant v2 thất bại: {}. Dùng fallback phản hồi trực quan.", e.getMessage());
-                aiResponseText = generateAssistantFallbackResponse(hybridContext, userMessage);
-            }
-        } else {
-            aiResponseText = generateAssistantFallbackResponse(hybridContext, userMessage);
-        }
-
-        // 5. Lưu tin nhắn phản hồi của Trợ lý (Role ASSISTANT)
         AiMessage assistantMsgEntity = new AiMessage();
         assistantMsgEntity.setConversation(conversation);
         assistantMsgEntity.setRole(AiMessageRole.ASSISTANT);
@@ -563,10 +594,8 @@ public class PersonalizedInsightEngine {
         assistantMsgEntity.setTokensUsed(Math.max(1, (userMessage.length() + aiResponseText.length()) / 4));
         assistantMsgEntity = messageRepository.save(assistantMsgEntity);
 
-        // 6. Xử lý bóc tách và ánh xạ trích dẫn nguồn bài báo
         citationProcessor.process(assistantMsgEntity, aiResponseText, hybridContext.getRelevantNews());
 
-        // 7. Cập nhật thời điểm cập nhật của cuộc hội thoại
         conversation.setUpdatedAt(Instant.now());
         conversationRepository.save(conversation);
 

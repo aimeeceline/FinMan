@@ -26,9 +26,12 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.core.io.ClassPathResource;
+import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.data.domain.PageRequest;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionTemplate;
 
 import java.io.InputStream;
 import java.math.BigDecimal;
@@ -66,6 +69,10 @@ public class DailyIntelligenceService {
     private final ObjectMapper objectMapper;
 
     private final Map<LocalDate, DailyDigest> memoryCache = new ConcurrentHashMap<>();
+    private final Map<LocalDate, Object> digestLocks = new ConcurrentHashMap<>();
+
+    @Autowired(required = false)
+    private PlatformTransactionManager transactionManager;
 
     @Autowired
     public DailyIntelligenceService(
@@ -111,85 +118,132 @@ public class DailyIntelligenceService {
 
     /**
      * Tổng hợp bản tin tài chính buổi sáng cho ngày targetDate (hoặc lấy từ DB/cache nếu đã tạo).
+     * Khóa theo từng ngày (per-date lock) bao ngoài giao dịch DB và tách lời gọi Gemini ra khỏi transaction
+     * để đảm bảo an toàn khi gọi đồng thời từ Scheduler và REST API.
      */
-    @Transactional
     public DailyDigest compileDailyDigest(LocalDate targetDate) {
-        if (targetDate == null) {
-            targetDate = LocalDate.now();
-        }
+        final LocalDate dateToUse = targetDate != null ? targetDate : LocalDate.now();
 
         // 1. Kiểm tra cache / DB trước để đảm bảo tính Idempotent
-        DailyDigest cachedMem = memoryCache.get(targetDate);
+        DailyDigest cachedMem = memoryCache.get(dateToUse);
         if (cachedMem != null) {
             return cachedMem;
         }
 
-        Optional<DailyDigest> existing = dailyDigestRepository.findByDigestDate(targetDate);
+        Optional<DailyDigest> existing = dailyDigestRepository.findByDigestDate(dateToUse);
         if (existing.isPresent()) {
             DailyDigest digest = existing.get();
-            memoryCache.put(targetDate, digest);
+            memoryCache.put(dateToUse, digest);
             return digest;
         }
 
-        log.info("DailyIntelligenceService: Bắt đầu tổng hợp bản tin sáng ngày {}...", targetDate);
-        long startTime = System.currentTimeMillis();
+        Object lock = digestLocks.computeIfAbsent(dateToUse, k -> new Object());
+        synchronized (lock) {
+            // Double-check sau khi nhận khóa
+            DailyDigest recheckedMem = memoryCache.get(dateToUse);
+            if (recheckedMem != null) {
+                return recheckedMem;
+            }
+            Optional<DailyDigest> recheckedDb = dailyDigestRepository.findByDigestDate(dateToUse);
+            if (recheckedDb.isPresent()) {
+                DailyDigest digest = recheckedDb.get();
+                memoryCache.put(dateToUse, digest);
+                return digest;
+            }
 
-        // 2. Thu thập dữ liệu Nhịp đập thị trường (Market Pulse)
-        List<MarketPulseItemDto> marketPulseList = collectMarketPulse();
-        String marketPulseJson = writeJson(marketPulseList);
+            log.info("DailyIntelligenceService: Bắt đầu tổng hợp bản tin sáng ngày {}...", dateToUse);
+            long startTime = System.currentTimeMillis();
 
-        // 3. Thu thập Top 5 tin tức tài chính quan trọng nhất trong 48 giờ qua
-        List<HeadlineItemDto> topHeadlines = collectTopHeadlines();
-        String topHeadlinesJson = writeJson(topHeadlines);
+            // 2. Thu thập dữ liệu Nhịp đập thị trường (Market Pulse)
+            List<MarketPulseItemDto> marketPulseList = collectMarketPulse();
+            String marketPulseJson = writeJson(marketPulseList);
 
-        // 4. Sinh nhận định kinh tế vĩ mô, takeaways và gợi ý prompt tương tác thông qua Gemini
-        AiMacroResult aiMacroResult = generateMacroSynthesis(marketPulseList, topHeadlines);
+            // 3. Thu thập Top 5 tin tức tài chính quan trọng nhất trong 48 giờ qua (trong read-only tx ngắn để khởi tạo lazy source/category)
+            List<HeadlineItemDto> topHeadlines = collectTopHeadlinesInReadTx();
+            String topHeadlinesJson = writeJson(topHeadlines);
 
-        // 5. Lưu trữ bản tin vào DB
-        DailyDigest digest = new DailyDigest();
-        digest.setDigestDate(targetDate);
-        digest.setAiMacroSummary(aiMacroResult.aiMacroSummary());
-        digest.setMarketPulseJson(marketPulseJson);
-        digest.setTopHeadlinesJson(topHeadlinesJson);
-        digest.setKeyTakeawaysJson(writeJson(aiMacroResult.keyTakeaways()));
-        digest.setSuggestedPromptsJson(writeJson(aiMacroResult.suggestedPrompts()));
-        digest.setStatus("READY");
+            // 4. Sinh nhận định kinh tế vĩ mô bên ngoài transaction DB (tránh giữ kết nối pool)
+            AiMacroResult aiMacroResult = generateMacroSynthesis(marketPulseList, topHeadlines);
 
-        DailyDigest saved = dailyDigestRepository.save(digest);
-        memoryCache.put(targetDate, saved);
+            // 5. Mở và commit giao dịch lưu bản tin vào DB bên trong khóa
+            DailyDigest saved = persistDailyDigest(dateToUse, marketPulseJson, topHeadlinesJson, aiMacroResult, false);
+            memoryCache.put(dateToUse, saved);
 
-        long elapsed = System.currentTimeMillis() - startTime;
-        log.info("DailyIntelligenceService: Đã tạo và lưu thành công bản tin sáng ngày {} trong {} ms.", targetDate, elapsed);
-        return saved;
+            long elapsed = System.currentTimeMillis() - startTime;
+            log.info("DailyIntelligenceService: Đã tạo và lưu thành công bản tin sáng ngày {} trong {} ms.", dateToUse, elapsed);
+            return saved;
+        }
     }
 
     /**
      * Ép buộc tổng hợp lại bản tin tài chính buổi sáng cho ngày targetDate (bỏ qua cache/DB hiện có).
      */
-    @Transactional
     public DailyDigest forceCompileDailyDigest(LocalDate targetDate) {
         final LocalDate dateToUse = targetDate != null ? targetDate : LocalDate.now();
+        Object lock = digestLocks.computeIfAbsent(dateToUse, k -> new Object());
 
-        log.info("DailyIntelligenceService: Bắt đầu tổng hợp LẠI bản tin sáng ngày {} (bỏ qua cache)...", dateToUse);
-        long startTime = System.currentTimeMillis();
+        synchronized (lock) {
+            log.info("DailyIntelligenceService: Bắt đầu tổng hợp LẠI bản tin sáng ngày {} (bỏ qua cache)...", dateToUse);
+            long startTime = System.currentTimeMillis();
 
-        // 1. Thu thập dữ liệu Nhịp đập thị trường (Market Pulse)
-        List<MarketPulseItemDto> marketPulseList = collectMarketPulse();
-        String marketPulseJson = writeJson(marketPulseList);
+            // 1. Thu thập dữ liệu Nhịp đập thị trường (Market Pulse)
+            List<MarketPulseItemDto> marketPulseList = collectMarketPulse();
+            String marketPulseJson = writeJson(marketPulseList);
 
-        // 2. Thu thập Top 5 tin tức tài chính quan trọng nhất trong 48 giờ qua
-        List<HeadlineItemDto> topHeadlines = collectTopHeadlines();
-        String topHeadlinesJson = writeJson(topHeadlines);
+            // 2. Thu thập Top 5 tin tức tài chính quan trọng nhất trong 48 giờ qua (trong read-only tx ngắn)
+            List<HeadlineItemDto> topHeadlines = collectTopHeadlinesInReadTx();
+            String topHeadlinesJson = writeJson(topHeadlines);
 
-        // 3. Sinh nhận định kinh tế vĩ mô, takeaways và gợi ý prompt tương tác thông qua Gemini
-        AiMacroResult aiMacroResult = generateMacroSynthesis(marketPulseList, topHeadlines);
+            // 3. Sinh nhận định kinh tế vĩ mô bên ngoài transaction DB
+            AiMacroResult aiMacroResult = generateMacroSynthesis(marketPulseList, topHeadlines);
 
-        // 4. Lưu hoặc cập nhật bản tin vào DB
-        DailyDigest digest = dailyDigestRepository.findByDigestDate(dateToUse).orElseGet(() -> {
-            DailyDigest d = new DailyDigest();
-            d.setDigestDate(dateToUse);
-            return d;
-        });
+            // 4. Lưu hoặc cập nhật bản tin vào DB trong giao dịch
+            DailyDigest saved = persistDailyDigest(dateToUse, marketPulseJson, topHeadlinesJson, aiMacroResult, true);
+            memoryCache.put(dateToUse, saved);
+
+            long elapsed = System.currentTimeMillis() - startTime;
+            log.info("DailyIntelligenceService: Đã tổng hợp lại thành công bản tin sáng ngày {} trong {} ms.", dateToUse, elapsed);
+            return saved;
+        }
+    }
+
+    private DailyDigest persistDailyDigest(LocalDate dateToUse,
+                                           String marketPulseJson,
+                                           String topHeadlinesJson,
+                                           AiMacroResult aiMacroResult,
+                                           boolean overwriteExisting) {
+        try {
+            if (transactionManager != null) {
+                TransactionTemplate txTemplate = new TransactionTemplate(transactionManager);
+                return txTemplate.execute(status -> saveDigestEntity(dateToUse, marketPulseJson, topHeadlinesJson, aiMacroResult, overwriteExisting));
+            }
+            return saveDigestEntity(dateToUse, marketPulseJson, topHeadlinesJson, aiMacroResult, overwriteExisting);
+        } catch (DataIntegrityViolationException ex) {
+            log.info("DailyIntelligenceService: Bản tin ngày {} đã được tạo bởi tiến trình khác (UNIQUE digest_date), đọc lại từ DB.", dateToUse);
+            return dailyDigestRepository.findByDigestDate(dateToUse).orElseThrow(() -> ex);
+        }
+    }
+
+    private DailyDigest saveDigestEntity(LocalDate dateToUse,
+                                         String marketPulseJson,
+                                         String topHeadlinesJson,
+                                         AiMacroResult aiMacroResult,
+                                         boolean overwriteExisting) {
+        DailyDigest digest;
+        if (overwriteExisting) {
+            digest = dailyDigestRepository.findByDigestDate(dateToUse).orElseGet(() -> {
+                DailyDigest d = new DailyDigest();
+                d.setDigestDate(dateToUse);
+                return d;
+            });
+        } else {
+            Optional<DailyDigest> existing = dailyDigestRepository.findByDigestDate(dateToUse);
+            if (existing.isPresent()) {
+                return existing.get();
+            }
+            digest = new DailyDigest();
+            digest.setDigestDate(dateToUse);
+        }
 
         digest.setAiMacroSummary(aiMacroResult.aiMacroSummary());
         digest.setMarketPulseJson(marketPulseJson);
@@ -198,12 +252,7 @@ public class DailyIntelligenceService {
         digest.setSuggestedPromptsJson(writeJson(aiMacroResult.suggestedPrompts()));
         digest.setStatus("READY");
 
-        DailyDigest saved = dailyDigestRepository.save(digest);
-        memoryCache.put(dateToUse, saved);
-
-        long elapsed = System.currentTimeMillis() - startTime;
-        log.info("DailyIntelligenceService: Đã tổng hợp lại thành công bản tin sáng ngày {} trong {} ms.", dateToUse, elapsed);
-        return saved;
+        return dailyDigestRepository.save(digest);
     }
 
     /**
@@ -473,6 +522,15 @@ public class DailyIntelligenceService {
         }
 
         return items;
+    }
+
+    private List<HeadlineItemDto> collectTopHeadlinesInReadTx() {
+        if (transactionManager != null) {
+            TransactionTemplate readTx = new TransactionTemplate(transactionManager);
+            readTx.setReadOnly(true);
+            return readTx.execute(status -> collectTopHeadlines());
+        }
+        return collectTopHeadlines();
     }
 
     private List<HeadlineItemDto> collectTopHeadlines() {

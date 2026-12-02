@@ -14,9 +14,12 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.core.io.ClassPathResource;
+import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.data.domain.PageRequest;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionTemplate;
 
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
@@ -50,13 +53,51 @@ public class NewsAiService {
             "HSG", "NKG", "DCM", "DPM", "FRT", "DGW", "CTR", "PVD", "PVS", "BSR"
     );
 
+    private static final int LOCK_STRIPES = 256;
+    private static final long MEMORY_CACHE_TTL_MS = 30 * 60 * 1000L; // 30 phút
+
+    private record CacheEntry(NewsSummary summary, long expiresAtMs) {}
+
     private final GeminiClient geminiClient;
     private final GeminiConfig geminiConfig;
     private final NewsArticleRepository articleRepository;
     private final NewsSummaryRepository summaryRepository;
     private final ObjectMapper objectMapper;
-    private final ConcurrentHashMap<Long, Object> articleLocks = new ConcurrentHashMap<>();
-    private final ConcurrentHashMap<Long, NewsSummary> summaryMemoryCache = new ConcurrentHashMap<>();
+    private final Object[] articleLockStripes = createLockStripes();
+    private final ConcurrentHashMap<Long, CacheEntry> summaryMemoryCache = new ConcurrentHashMap<>();
+
+    @Autowired(required = false)
+    private PlatformTransactionManager transactionManager;
+
+    private static Object[] createLockStripes() {
+        Object[] stripes = new Object[LOCK_STRIPES];
+        for (int i = 0; i < LOCK_STRIPES; i++) {
+            stripes[i] = new Object();
+        }
+        return stripes;
+    }
+
+    private Object getLockForArticle(Long articleId) {
+        return articleLockStripes[Math.floorMod(articleId.hashCode(), LOCK_STRIPES)];
+    }
+
+    private NewsSummary getFromMemoryCache(Long articleId) {
+        CacheEntry entry = summaryMemoryCache.get(articleId);
+        if (entry == null) {
+            return null;
+        }
+        if (System.currentTimeMillis() > entry.expiresAtMs()) {
+            summaryMemoryCache.remove(articleId, entry);
+            return null;
+        }
+        return entry.summary();
+    }
+
+    private void putInMemoryCache(Long articleId, NewsSummary summary) {
+        if (articleId != null && summary != null) {
+            summaryMemoryCache.put(articleId, new CacheEntry(summary, System.currentTimeMillis() + MEMORY_CACHE_TTL_MS));
+        }
+    }
 
     @Autowired
     public NewsAiService(GeminiClient geminiClient,
@@ -73,48 +114,115 @@ public class NewsAiService {
 
     /**
      * Tóm tắt bài báo tài chính thành 3 bullet points, nhận diện sắc thái và mã cổ phiếu.
-     * Bắt buộc kiểm tra cache trong bảng news_summaries trước khi gọi Gemini API.
+     * - Kiểm tra L1 cache (có TTL 30 phút) và L2 DB cache trước khi gọi Gemini API.
+     * - Khóa phân vùng theo articleId (Striped Lock) bao ngoài giao dịch DB:
+     *   gọi Gemini ở ngoài transaction (không giữ kết nối HikariCP), chỉ mở và commit
+     *   giao dịch lưu DB bên trong khóa để luồng tiếp theo chắc chắn nhìn thấy bản ghi đã commit.
      */
-    @Transactional
     public NewsSummary summarizeArticle(Long articleId) {
         if (articleId == null) {
             throw new IllegalArgumentException("ID bài viết không được để trống");
         }
 
-        // 1. Kiểm tra nhanh trong L1 memory cache & database cache trước (< 1ms - 10ms, 0 token AI)
-        NewsSummary memCached = summaryMemoryCache.get(articleId);
+        // 1. Kiểm tra nhanh trong L1 memory cache (có TTL) & database cache trước (< 1ms - 10ms, 0 token AI)
+        NewsSummary memCached = getFromMemoryCache(articleId);
         if (memCached != null) {
             return memCached;
         }
 
         Optional<NewsSummary> cached = summaryRepository.findByArticleId(articleId);
         if (cached.isPresent()) {
-            summaryMemoryCache.put(articleId, cached.get());
+            putInMemoryCache(articleId, cached.get());
             return cached.get();
         }
 
-        Object lock = articleLocks.computeIfAbsent(articleId, k -> new Object());
+        Object lock = getLockForArticle(articleId);
         synchronized (lock) {
-            try {
-                // Double-check cache sau khi vào vùng đồng bộ hóa để chặn gọi trùng
-                Optional<NewsSummary> rechecked = summaryRepository.findByArticleId(articleId);
-                if (rechecked.isPresent()) {
-                    summaryMemoryCache.put(articleId, rechecked.get());
-                    return rechecked.get();
-                }
+            // Double-check cache sau khi vào vùng đồng bộ hóa để chặn gọi trùng
+            NewsSummary memRechecked = getFromMemoryCache(articleId);
+            if (memRechecked != null) {
+                return memRechecked;
+            }
+            Optional<NewsSummary> rechecked = summaryRepository.findByArticleId(articleId);
+            if (rechecked.isPresent()) {
+                putInMemoryCache(articleId, rechecked.get());
+                return rechecked.get();
+            }
 
+            // Đọc bài viết và build prompt trong transaction ngắn (khởi tạo lazy source/category an toàn)
+            PreparedArticleContext preparedContext = loadArticleAndBuildPrompt(articleId);
+
+            // Gọi Gemini AI bên ngoài transaction để không giữ kết nối DB trong lúc chờ HTTP
+            NewsSummary preparedSummary = buildSummaryFromAiOrFallback(preparedContext.article(), preparedContext.prompt());
+
+            // Mở và commit giao dịch lưu DB bên trong khóa
+            NewsSummary savedSummary = saveSummaryInTransaction(articleId, preparedContext.article(), preparedSummary);
+            putInMemoryCache(articleId, savedSummary);
+            return savedSummary;
+        }
+    }
+
+    private record PreparedArticleContext(NewsArticle article, String prompt) {}
+
+    private PreparedArticleContext loadArticleAndBuildPrompt(Long articleId) {
+        if (transactionManager != null) {
+            TransactionTemplate readTx = new TransactionTemplate(transactionManager);
+            readTx.setReadOnly(true);
+            return readTx.execute(status -> {
                 NewsArticle article = articleRepository.findById(articleId)
                         .orElseThrow(() -> new ResourceNotFoundException("Không tìm thấy bài viết với ID: " + articleId));
-
-                NewsSummary generated = generateAndSaveSummary(article);
-                if (article.getId() != null && generated != null) {
-                    summaryMemoryCache.put(article.getId(), generated);
+                // Khởi tạo trước tên nguồn & danh mục trong phiên Hibernate
+                if (article.getSource() != null) {
+                    article.getSource().getName();
                 }
-                return generated;
-            } finally {
-                articleLocks.remove(articleId);
-            }
+                if (article.getCategory() != null) {
+                    article.getCategory().getNameVi();
+                }
+                return new PreparedArticleContext(article, buildStructuredPrompt(article));
+            });
         }
+        NewsArticle article = articleRepository.findById(articleId)
+                .orElseThrow(() -> new ResourceNotFoundException("Không tìm thấy bài viết với ID: " + articleId));
+        return new PreparedArticleContext(article, buildStructuredPrompt(article));
+    }
+
+    private NewsSummary buildSummaryFromAiOrFallback(NewsArticle article, String prompt) {
+        NewsSummary summary = null;
+
+        try {
+            if (geminiClient != null) {
+                String rawResponse = geminiClient.generateContent(prompt, true);
+                if (rawResponse != null && !rawResponse.isBlank()) {
+                    summary = parseGeminiResponse(article, rawResponse);
+                }
+            }
+        } catch (Exception e) {
+            log.warn("Lỗi khi gọi Gemini tóm tắt bài viết ID '{}' ({}), chuyển sang cơ chế fallback: {}",
+                    article.getId(), article.getTitle(), e.getMessage());
+        }
+
+        return summary != null ? summary : buildFallbackSummary(article);
+    }
+
+    private NewsSummary saveSummaryInTransaction(Long articleId, NewsArticle article, NewsSummary summary) {
+        try {
+            if (transactionManager != null) {
+                TransactionTemplate txTemplate = new TransactionTemplate(transactionManager);
+                return txTemplate.execute(status -> persistSummaryAndMarkProcessed(article, summary));
+            }
+            return persistSummaryAndMarkProcessed(article, summary);
+        } catch (DataIntegrityViolationException ex) {
+            // Phòng ngừa race condition giữa nhiều instance: bản ghi đã được instance khác lưu trước theo UNIQUE(article_id)
+            log.info("Phát hiện bản ghi NewsSummary cho articleId={} đã tồn tại (UNIQUE constraint), đọc lại từ DB.", articleId);
+            return summaryRepository.findByArticleId(articleId).orElseThrow(() -> ex);
+        }
+    }
+
+    private NewsSummary persistSummaryAndMarkProcessed(NewsArticle article, NewsSummary summary) {
+        NewsSummary savedSummary = summaryRepository.saveAndFlush(summary);
+        article.setIsAiProcessed(true);
+        articleRepository.saveAndFlush(article);
+        return savedSummary;
     }
 
     @Transactional

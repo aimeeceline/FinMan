@@ -37,12 +37,67 @@ public class MarketApiClient {
     @Value("${market.api.enabled:true}")
     private boolean apiEnabled;
 
+    /**
+     * Chỉ cho phép sinh dữ liệu mô phỏng (fallback mock) ở môi trường dev/demo.
+     * Mặc định false để tránh ghi đè giá giả vào cơ sở dữ liệu thật khi API ngoài gián đoạn.
+     */
+    @Value("${market.api.allow-mock-fallback:false}")
+    private boolean allowMockFallback;
+
     public MarketApiClient() {
         this.objectMapper = new ObjectMapper();
     }
 
     public MarketApiClient(ObjectMapper objectMapper) {
         this.objectMapper = objectMapper != null ? objectMapper : new ObjectMapper();
+    }
+
+    public void setAllowMockFallback(boolean allowMockFallback) {
+        this.allowMockFallback = allowMockFallback;
+    }
+
+    public boolean isAllowMockFallback() {
+        return allowMockFallback;
+    }
+
+    /**
+     * Làm tròn giá theo đúng quy định bước giá của từng sàn giao dịch Việt Nam:
+     * - HOSE: dưới 10.000đ bước 10đ; từ 10.000đ đến 49.950đ bước 50đ; từ 50.000đ trở lên bước 100đ.
+     * - HNX & UPCOM: bước giá 100đ.
+     */
+    public long roundToTickSize(long price, String exchange) {
+        if (price <= 0) {
+            return 0L;
+        }
+        long tick;
+        if ("HNX".equalsIgnoreCase(exchange) || "UPCOM".equalsIgnoreCase(exchange)) {
+            tick = 100L;
+        } else {
+            if (price < 10_000L) {
+                tick = 10L;
+            } else if (price < 50_000L) {
+                tick = 50L;
+            } else {
+                tick = 100L;
+            }
+        }
+        return Math.round((double) price / tick) * tick;
+    }
+
+    /**
+     * Biên độ dao động giá trần/sàn theo từng sàn chứng khoán Việt Nam:
+     * - HOSE: ±7%
+     * - HNX: ±10%
+     * - UPCOM: ±15%
+     */
+    public double getPriceBandPercent(String exchange) {
+        if ("HNX".equalsIgnoreCase(exchange)) {
+            return 0.10;
+        }
+        if ("UPCOM".equalsIgnoreCase(exchange)) {
+            return 0.15;
+        }
+        return 0.07;
     }
 
     /**
@@ -56,8 +111,12 @@ public class MarketApiClient {
                     return remote;
                 }
             } catch (Exception e) {
-                log.warn("MarketApiClient: Không thể lấy chỉ số từ API ngoài ({}), kích hoạt Fallback Provider.", e.getMessage());
+                log.warn("MarketApiClient: Không thể lấy chỉ số từ API ngoài ({}).", e.getMessage());
             }
+        }
+        if (!allowMockFallback) {
+            log.warn("MarketApiClient: API thị trường ngoài không khả dụng và allowMockFallback=false; giữ nguyên dữ liệu cũ (stale) trong CSDL.");
+            return List.of();
         }
         return generateFallbackIndices();
     }
@@ -76,8 +135,12 @@ public class MarketApiClient {
                     return remote;
                 }
             } catch (Exception e) {
-                log.warn("MarketApiClient: Không thể lấy giá cổ phiếu từ API ngoài ({}), kích hoạt Fallback Provider.", e.getMessage());
+                log.warn("MarketApiClient: Không thể lấy giá cổ phiếu từ API ngoài ({}).", e.getMessage());
             }
+        }
+        if (!allowMockFallback) {
+            log.warn("MarketApiClient: Không thể cập nhật báo giá từ API ngoài và allowMockFallback=false; giữ nguyên dữ liệu hiện có (stale).");
+            return List.of();
         }
         return generateFallbackQuotes(symbols);
     }
@@ -96,8 +159,12 @@ public class MarketApiClient {
                     return remote;
                 }
             } catch (Exception e) {
-                log.warn("MarketApiClient: Không thể lấy lịch sử EOD từ API ngoài cho {} ({}), kích hoạt Fallback.", symbol, e.getMessage());
+                log.warn("MarketApiClient: Không thể lấy lịch sử EOD từ API ngoài cho {} ({}).", symbol, e.getMessage());
             }
+        }
+        if (!allowMockFallback) {
+            log.warn("MarketApiClient: Không thể lấy lịch sử EOD cho {} và allowMockFallback=false; trả về rỗng để tránh lưu dữ liệu giả.", symbol);
+            return List.of();
         }
         return generateFallbackHistory(symbol, fromDate, toDate);
     }
@@ -297,17 +364,19 @@ public class MarketApiClient {
                     break;
             }
 
-            // Biến động nhẹ quanh giá tham chiếu (VND nguyên vẹn)
+            // Biến động nhẹ quanh giá tham chiếu (VND nguyên vẹn), tuân thủ bước giá và biên độ theo sàn
+            double band = getPriceBandPercent(exchange);
             double deltaPct = (random.nextDouble() - 0.45) * 4.0; // -1.8% to +2.2%
-            long chg = (long) (baseRef * deltaPct / 100);
-            chg = (chg / 50) * 50; // Bước giá 50đ theo sàn HOSE
-            long cur = baseRef + chg;
+            long rawCur = Math.round(baseRef * (1.0 + deltaPct / 100.0));
+            long cur = roundToTickSize(rawCur, exchange);
+            long ceil = roundToTickSize(Math.round(baseRef * (1.0 + band)), exchange);
+            long floor = roundToTickSize(Math.round(baseRef * (1.0 - band)), exchange);
+            cur = Math.max(floor, Math.min(ceil, cur));
+            long chg = cur - baseRef;
             BigDecimal pct = BigDecimal.valueOf((double) chg / baseRef * 100).setScale(2, RoundingMode.HALF_UP);
 
-            long ceil = (long) (baseRef * 1.07 / 50) * 50;
-            long floor = (long) (baseRef * 0.93 / 50) * 50;
-            long high = Math.min(ceil, cur + 200);
-            long low = Math.max(floor, cur - 250);
+            long high = Math.min(ceil, roundToTickSize(cur + 200, exchange));
+            long low = Math.max(floor, roundToTickSize(cur - 200, exchange));
             long vol = 3_000_000L + random.nextInt(10_000_000);
 
             list.add(new StockQuoteDto(upper, company, exchange, sector, cur, chg, pct, baseRef, ceil, floor, baseRef, high, low, vol, vol * cur));
@@ -330,10 +399,10 @@ public class MarketApiClient {
             // Bỏ qua Thứ 7 & Chủ Nhật
             if (cur.getDayOfWeek().getValue() <= 5) {
                 double drift = (random.nextDouble() - 0.48) * 0.03;
-                long close = (long) (lastClose * (1 + drift) / 50) * 50;
+                long close = roundToTickSize(Math.round(lastClose * (1 + drift)), "HOSE");
                 long open = lastClose;
-                long high = Math.max(open, close) + random.nextInt(300);
-                long low = Math.min(open, close) - random.nextInt(300);
+                long high = roundToTickSize(Math.max(open, close) + random.nextInt(300), "HOSE");
+                long low = roundToTickSize(Math.min(open, close) - random.nextInt(300), "HOSE");
                 long chg = close - open;
                 BigDecimal pct = open > 0 ? BigDecimal.valueOf((double) chg / open * 100).setScale(2, RoundingMode.HALF_UP) : BigDecimal.ZERO;
                 long vol = 2_000_000L + random.nextInt(5_000_000);

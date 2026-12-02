@@ -45,29 +45,27 @@ class NewsIngestionAndDeduplicationTest {
 
     @BeforeEach
     void setUp() {
-        articleRepository.deleteAll();
-        sourceRepository.deleteAll();
-        categoryRepository.deleteAll();
+        articleRepository.deleteAllInBatch();
 
         rssFeedParser = new RssFeedParser();
         newsApiClient = new NewsApiClient();
         deduplicationService = new NewsDeduplicationService(articleRepository);
 
-        vnExpressSource = sourceRepository.save(new NewsSource(
+        vnExpressSource = sourceRepository.findByCode("VNEXPRESS").orElseGet(() -> sourceRepository.saveAndFlush(new NewsSource(
                 "VNEXPRESS", "VnExpress Kinh Doanh",
                 "https://vnexpress.net/kinh-doanh", "https://vnexpress.net/rss/kinh-doanh.rss", true
-        ));
-        cafeFSource = sourceRepository.save(new NewsSource(
+        )));
+        cafeFSource = sourceRepository.findByCode("CAFEF").orElseGet(() -> sourceRepository.saveAndFlush(new NewsSource(
                 "CAFEF", "CafeF",
                 "https://cafef.vn", "https://cafef.vn/tai-chinh-ngan-hang.rss", true
-        ));
+        )));
 
-        stockCategory = categoryRepository.save(new NewsCategory(
+        stockCategory = categoryRepository.findByCode("STOCK").orElseGet(() -> categoryRepository.saveAndFlush(new NewsCategory(
                 "STOCK", "Chứng khoán", "Thị trường chứng khoán", 1
-        ));
-        bankingCategory = categoryRepository.save(new NewsCategory(
+        )));
+        bankingCategory = categoryRepository.findByCode("BANKING").orElseGet(() -> categoryRepository.saveAndFlush(new NewsCategory(
                 "BANKING", "Ngân hàng & Lãi suất", "Ngân hàng và lãi suất", 2
-        ));
+        )));
     }
 
     @Test
@@ -104,7 +102,7 @@ class NewsIngestionAndDeduplicationTest {
         assertThat(article.getThumbnailUrl()).isEqualTo("https://i1-kinhdoanh.vnecdn.net/thumb1.jpg");
         assertThat(article.getPublishedAt()).isEqualTo(Instant.parse("2026-11-04T02:30:00Z"));
         assertThat(article.getTitleHash())
-                .isEqualTo(deduplicationService.computeTitleHash(article.getTitle(), vnExpressSource.getId()));
+                .isEqualTo(deduplicationService.computeTitleHash(article.getTitle(), vnExpressSource.getId(), article.getPublishedAt()));
     }
 
     @Test
@@ -172,9 +170,9 @@ class NewsIngestionAndDeduplicationTest {
     @Test
     @DisplayName("TC_NEWS_01 & TC_NEWS_04: NewsCollectorService thu thập >= 20 bài viết và cô lập lỗi từng nguồn")
     void testCollectorSavesAtLeast20ValidArticlesAndIsolatesSourceFailure() {
-        NewsSource brokenSource = sourceRepository.save(new NewsSource(
+        NewsSource brokenSource = sourceRepository.findByCode("VIETSTOCK").orElseGet(() -> sourceRepository.saveAndFlush(new NewsSource(
                 "VIETSTOCK", "Vietstock", "https://vietstock.vn", "https://vietstock.vn/rss/broken.rss", true
-        ));
+        )));
 
         List<NewsArticle> batch1 = new ArrayList<>();
         for (int i = 1; i <= 15; i++) {

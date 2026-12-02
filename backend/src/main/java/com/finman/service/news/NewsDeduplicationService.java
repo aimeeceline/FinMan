@@ -9,6 +9,8 @@ import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.text.Normalizer;
 import java.time.Instant;
+import java.time.LocalDate;
+import java.time.ZoneOffset;
 import java.time.temporal.ChronoUnit;
 import java.util.Arrays;
 import java.util.Collection;
@@ -120,6 +122,20 @@ public class NewsDeduplicationService {
         String normalizedTitle = normalizeTitle(rawTitle);
         String sourceKey = sourceId != null ? String.valueOf(sourceId) : "0";
         return generateSha256(normalizedTitle + ":" + sourceKey);
+    }
+
+    /**
+     * Tính mã băm kèm ngày xuất bản UTC: SHA-256(normalized_title + ":" + source_id + ":" + yyyy-MM-dd)
+     * để tránh chặn vĩnh viễn các bản tin tiêu đề định kỳ theo ngày (ví dụ: "Giá vàng hôm nay").
+     */
+    public String computeTitleHash(String rawTitle, Long sourceId, Instant publishedAt) {
+        String normalizedTitle = normalizeTitle(rawTitle);
+        String sourceKey = sourceId != null ? String.valueOf(sourceId) : "0";
+        if (publishedAt == null) {
+            return generateSha256(normalizedTitle + ":" + sourceKey);
+        }
+        LocalDate publishDate = publishedAt.atZone(ZoneOffset.UTC).toLocalDate();
+        return generateSha256(normalizedTitle + ":" + sourceKey + ":" + publishDate);
     }
 
     /**

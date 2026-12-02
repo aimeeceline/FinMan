@@ -316,8 +316,14 @@ public class HybridContextBuilder {
         for (NewsArticle a : articles) {
             NewsSummary s = summaryMap.get(a.getId());
             String publishedStr = a.getPublishedAt() != null ? a.getPublishedAt().toString() : "Vừa cập nhật";
-            String sourceName = (a.getSource() != null && a.getSource().getName() != null)
-                    ? a.getSource().getName() : "Tin tài chính";
+            String sourceName = "Tin tài chính";
+            try {
+                if (a.getSource() != null && a.getSource().getName() != null) {
+                    sourceName = a.getSource().getName();
+                }
+            } catch (jakarta.persistence.EntityNotFoundException ignored) {
+                // Phòng thủ khi bản ghi nguồn tin bị xóa mềm/mất liên kết trong CSDL
+            }
 
             result.add(new RetrievedNewsItem(
                     citationIndex++,

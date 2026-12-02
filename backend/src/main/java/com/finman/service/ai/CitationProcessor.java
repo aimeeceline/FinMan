@@ -71,29 +71,40 @@ public class CitationProcessor {
         return false;
     }
 
+    private static final Pattern CLOSE_SANDBOX_TAG = Pattern.compile("(?i)</\\s*untrusted_external_news\\s*>");
+    private static final Pattern OPEN_SANDBOX_TAG = Pattern.compile("(?i)<\\s*untrusted_external_news\\s*>");
+    private static final Pattern OPEN_SCRIPT_TAG = Pattern.compile("(?i)<\\s*script");
+    private static final Pattern CLOSE_SCRIPT_TAG = Pattern.compile("(?i)</\\s*script\\s*>");
+
     /**
      * Vệ sinh dữ liệu bài báo bên ngoài (External News Content Sanitization):
-     * - Khử toàn bộ thẻ đóng </untrusted_external_news> để ngăn chặn sandbox escaping.
-     * - Vô hiệu hóa các câu lệnh can thiệp hệ thống nếu phát hiện.
+     * - Khử thẻ đóng/mở <untrusted_external_news> và <script> không phân biệt chữ hoa/thường để giảm nguy cơ sandbox escaping.
+     * - Lọc các mẫu câu lệnh ghi đè chỉ thị hệ thống phổ biến (lớp phòng vệ cơ bản).
      */
     public String sanitizeExternalContent(String rawContent) {
         if (rawContent == null || rawContent.isBlank()) {
             return "";
         }
 
-        // 1. Chống sandbox escaping (vượt rào thẻ XML)
-        String sanitized = rawContent
-                .replace("</untrusted_external_news>", "&lt;/untrusted_external_news&gt;")
-                .replace("<untrusted_external_news>", "&lt;untrusted_external_news&gt;")
-                .replace("<script", "&lt;script")
-                .replace("</script>", "&lt;/script&gt;");
+        // 1. Chống sandbox escaping không phân biệt hoa/thường
+        String sanitized = CLOSE_SANDBOX_TAG.matcher(rawContent).replaceAll("&lt;/untrusted_external_news&gt;");
+        sanitized = OPEN_SANDBOX_TAG.matcher(sanitized).replaceAll("&lt;untrusted_external_news&gt;");
+        sanitized = OPEN_SCRIPT_TAG.matcher(sanitized).replaceAll("&lt;script");
+        sanitized = CLOSE_SCRIPT_TAG.matcher(sanitized).replaceAll("&lt;/script&gt;");
 
-        // 2. Trung hòa các mẫu Prompt Injection nếu có trong văn bản
+        // 2. Lọc các mẫu Prompt Injection phổ biến nếu có trong văn bản
         for (Pattern pattern : INJECTION_PATTERNS) {
             sanitized = pattern.matcher(sanitized).replaceAll("[CANH_BAO_PROMPT_INJECTION_DA_BI_TRIET_TIEU]");
         }
 
         return sanitized;
+    }
+
+    /**
+     * Vệ sinh câu hỏi đầu vào của người dùng trước khi ghép vào prompt gửi tới LLM.
+     */
+    public String sanitizeUserInput(String userMessage) {
+        return sanitizeExternalContent(userMessage);
     }
 
     /**

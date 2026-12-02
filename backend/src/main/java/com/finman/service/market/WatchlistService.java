@@ -64,7 +64,7 @@ public class WatchlistService {
             throw new IllegalArgumentException("Mã cổ phiếu " + stock.getSymbol() + " đã có trong danh sách theo dõi của bạn.");
         }
 
-        int maxOrder = (int) userWatchlistRepository.countByUserId(userId);
+        int maxOrder = userWatchlistRepository.findMaxDisplayOrderByUserId(userId);
 
         UserWatchlist watchlist = new UserWatchlist();
         watchlist.setUser(user);

@@ -40,6 +40,9 @@ class NewsAiServiceTest {
     @Autowired
     private NewsSummaryRepository summaryRepository;
 
+    @Autowired
+    private org.springframework.transaction.PlatformTransactionManager transactionManager;
+
     private ObjectMapper objectMapper;
     private GeminiConfig geminiConfig;
     private NewsSource cafeFSource;
@@ -47,21 +50,19 @@ class NewsAiServiceTest {
 
     @BeforeEach
     void setUp() {
-        summaryRepository.deleteAll();
-        articleRepository.deleteAll();
-        sourceRepository.deleteAll();
-        categoryRepository.deleteAll();
+        summaryRepository.deleteAllInBatch();
+        articleRepository.deleteAllInBatch();
 
         objectMapper = new ObjectMapper();
         geminiConfig = new GeminiConfig();
         geminiConfig.setModel("gemini-2.5-flash");
 
-        cafeFSource = sourceRepository.save(new NewsSource(
+        cafeFSource = sourceRepository.findByCode("CAFEF").orElseGet(() -> sourceRepository.saveAndFlush(new NewsSource(
                 "CAFEF", "CafeF", "https://cafef.vn", "https://cafef.vn/rss", true
-        ));
-        stockCategory = categoryRepository.save(new NewsCategory(
+        )));
+        stockCategory = categoryRepository.findByCode("STOCK").orElseGet(() -> categoryRepository.saveAndFlush(new NewsCategory(
                 "STOCK", "Chứng khoán", "Tin tức thị trường chứng khoán", 1
-        ));
+        )));
     }
 
     @Test
@@ -161,6 +162,75 @@ class NewsAiServiceTest {
         assertThat(bullets).hasSize(3);
         assertThat(fallbackSummary.getRelatedTickers()).contains("VCB").contains("FPT");
         assertThat(fallbackSummary.getSentiment()).isIn("POSITIVE", "NEGATIVE", "NEUTRAL");
+    }
+
+    @Test
+    @org.springframework.transaction.annotation.Transactional(propagation = org.springframework.transaction.annotation.Propagation.NOT_SUPPORTED)
+    @DisplayName("Kiểm thử đồng thời (Concurrency): nhiều luồng cùng tóm tắt 1 bài chỉ gọi Gemini đúng 1 lần")
+    void testConcurrentSummarizeCallsGeminiOnlyOnce() throws Exception {
+        NewsArticle article = articleRepository.saveAndFlush(new NewsArticle(
+                cafeFSource,
+                stockCategory,
+                "FPT công bố kết quả kinh doanh tăng trưởng mạnh",
+                "hash_ai_concurrent_03",
+                "Doanh thu công nghệ thông tin nước ngoài tăng trưởng ấn tượng.",
+                "Chi tiết kết quả kinh doanh...",
+                "https://cafef.vn/fpt-concurrent-test.chn",
+                null,
+                "CafeF",
+                Instant.now()
+        ));
+
+        AtomicInteger geminiCallCount = new AtomicInteger(0);
+        GeminiClient slowStubClient = (prompt, jsonMode) -> {
+            geminiCallCount.incrementAndGet();
+            try {
+                Thread.sleep(100);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+            return """
+                    {
+                      "bulletPoints": ["Ý 1 FPT tăng trưởng", "Ý 2 Doanh thu cao", "Ý 3 Triển vọng tích cực"],
+                      "sentiment": "POSITIVE",
+                      "sentimentReason": "Tăng trưởng mạnh",
+                      "impactAnalysis": "Tích cực cho cổ phiếu công nghệ",
+                      "relatedTickers": ["FPT"],
+                      "tags": ["#FPT"]
+                    }
+                    """;
+        };
+
+        NewsAiService newsAiService = new NewsAiService(
+                slowStubClient, geminiConfig, articleRepository, summaryRepository, objectMapper
+        );
+        org.springframework.test.util.ReflectionTestUtils.setField(newsAiService, "transactionManager", transactionManager);
+
+        int threadCount = 5;
+        var executor = java.util.concurrent.Executors.newFixedThreadPool(threadCount);
+        var startLatch = new java.util.concurrent.CountDownLatch(1);
+        var futures = new java.util.ArrayList<java.util.concurrent.Future<NewsSummary>>();
+
+        try {
+            for (int i = 0; i < threadCount; i++) {
+                futures.add(executor.submit(() -> {
+                    startLatch.await();
+                    return newsAiService.summarizeArticle(article.getId());
+                }));
+            }
+            startLatch.countDown();
+
+            for (var f : futures) {
+                NewsSummary res = f.get();
+                assertThat(res).isNotNull();
+                assertThat(res.getSentiment()).isEqualTo("POSITIVE");
+            }
+            assertThat(geminiCallCount.get()).isEqualTo(1);
+        } finally {
+            executor.shutdown();
+            summaryRepository.deleteAllInBatch();
+            articleRepository.deleteAllInBatch();
+        }
     }
 }
 

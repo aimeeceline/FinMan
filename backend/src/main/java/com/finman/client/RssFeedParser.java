@@ -11,6 +11,7 @@ import org.w3c.dom.Element;
 import org.w3c.dom.Node;
 import org.w3c.dom.NodeList;
 
+import javax.xml.XMLConstants;
 import javax.xml.parsers.DocumentBuilder;
 import javax.xml.parsers.DocumentBuilderFactory;
 import java.io.ByteArrayInputStream;
@@ -134,18 +135,20 @@ public class RssFeedParser {
 
         try {
             DocumentBuilderFactory dbFactory = DocumentBuilderFactory.newInstance();
-            // Bảo vệ chống tấn công XXE toàn diện trong khi vẫn cho phép DOCTYPE thông thường từ các feed RSS
-            dbFactory.setFeature("http://apache.org/xml/features/disallow-doctype-decl", false);
+            // Phòng chống tấn công XXE: bật FEATURE_SECURE_PROCESSING và vô hiệu hóa DOCTYPE / thực thể ngoài
+            dbFactory.setFeature(XMLConstants.FEATURE_SECURE_PROCESSING, true);
+            dbFactory.setFeature("http://apache.org/xml/features/disallow-doctype-decl", true);
             dbFactory.setFeature("http://xml.org/sax/features/external-general-entities", false);
             dbFactory.setFeature("http://xml.org/sax/features/external-parameter-entities", false);
             dbFactory.setFeature("http://apache.org/xml/features/nonvalidating/load-external-dtd", false);
-            dbFactory.setXIncludeAware(false);
-            dbFactory.setExpandEntityReferences(false);
-            dbFactory.setFeature("http://apache.org/xml/features/nonvalidating/load-external-dtd", false);
+            dbFactory.setAttribute(XMLConstants.ACCESS_EXTERNAL_DTD, "");
+            dbFactory.setAttribute(XMLConstants.ACCESS_EXTERNAL_SCHEMA, "");
             dbFactory.setXIncludeAware(false);
             dbFactory.setExpandEntityReferences(false);
 
             DocumentBuilder dBuilder = dbFactory.newDocumentBuilder();
+            // Tắt in mặc định "[Fatal Error]" ra System.err của Xerces; vẫn ném SAXParseException và chặn XXE đầy đủ
+            dBuilder.setErrorHandler(new org.xml.sax.helpers.DefaultHandler());
             Document doc = dBuilder.parse(inputStream);
             doc.getDocumentElement().normalize();
 
@@ -183,7 +186,8 @@ public class RssFeedParser {
 
                     String normalizedTitle = normalizeTitle(cleanTitle);
                     String sourceKey = source.getId() != null ? String.valueOf(source.getId()) : "0";
-                    String titleHash = generateSha256(normalizedTitle + ":" + sourceKey);
+                    String publishDateKey = publishedAt.atZone(ZoneOffset.UTC).toLocalDate().toString();
+                    String titleHash = generateSha256(normalizedTitle + ":" + sourceKey + ":" + publishDateKey);
 
                     NewsArticle article = new NewsArticle();
                     article.setSource(source);

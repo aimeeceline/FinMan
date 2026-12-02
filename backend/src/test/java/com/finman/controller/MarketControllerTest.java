@@ -210,5 +210,42 @@ class MarketControllerTest {
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.data", hasSize(0)));
     }
+
+    @Test
+    @DisplayName("Cô lập dữ liệu 2 người dùng: User B không thể xem, sửa (403) hay xóa (403) Watchlist của User A")
+    void testWatchlistCrossUserIsolationReturns403() throws Exception {
+        // User A thêm FPT vào Watchlist
+        WatchlistAddRequest addReq = new WatchlistAddRequest("FPT", "Ghi chú riêng của User A", 155000L);
+        String createRes = mockMvc.perform(post("/api/v1/market/watchlist")
+                        .header("Authorization", "Bearer " + jwtToken)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(addReq)))
+                .andExpect(status().isCreated())
+                .andReturn().getResponse().getContentAsString();
+        Long userAWatchlistId = objectMapper.readTree(createRes).path("data").path("id").asLong();
+
+        // Tạo User B và JWT riêng
+        User userB = userRepository.save(new User("other_investor@finman.com", "hashed_pw", "Nhà Đầu Tư B"));
+        String tokenB = jwtTokenProvider.generateToken(userB.getId(), userB.getEmail());
+
+        // User B xem watchlist của mình -> rỗng, không thấy mục của User A
+        mockMvc.perform(get("/api/v1/market/watchlist")
+                        .header("Authorization", "Bearer " + tokenB))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data", hasSize(0)));
+
+        // User B cố tình cập nhật mục watchlist của User A -> 403 Forbidden
+        WatchlistUpdateRequest hijackReq = new WatchlistUpdateRequest("Sửa trái phép", 100000L, false, 1);
+        mockMvc.perform(put("/api/v1/market/watchlist/" + userAWatchlistId)
+                        .header("Authorization", "Bearer " + tokenB)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(hijackReq)))
+                .andExpect(status().isForbidden());
+
+        // User B cố tình xóa mục watchlist của User A theo ID -> 403 Forbidden
+        mockMvc.perform(delete("/api/v1/market/watchlist/" + userAWatchlistId)
+                        .header("Authorization", "Bearer " + tokenB))
+                .andExpect(status().isForbidden());
+    }
 }
 

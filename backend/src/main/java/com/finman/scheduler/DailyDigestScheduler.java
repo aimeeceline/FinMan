@@ -4,6 +4,7 @@ import com.finman.entity.DailyDigest;
 import com.finman.service.intelligence.DailyIntelligenceService;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.context.event.ApplicationReadyEvent;
 import org.springframework.context.event.EventListener;
 import org.springframework.scheduling.annotation.Scheduled;
@@ -26,6 +27,9 @@ public class DailyDigestScheduler {
     private final DailyIntelligenceService dailyIntelligenceService;
     private final AtomicBoolean isCompiling = new AtomicBoolean(false);
 
+    @Value("${intelligence.daily-digest.startup-seed-enabled:true}")
+    private boolean startupSeedEnabled = true;
+
     public DailyDigestScheduler(DailyIntelligenceService dailyIntelligenceService) {
         this.dailyIntelligenceService = dailyIntelligenceService;
     }
@@ -35,6 +39,9 @@ public class DailyDigestScheduler {
      */
     @EventListener(ApplicationReadyEvent.class)
     public void onApplicationReady() {
+        if (!startupSeedEnabled) {
+            return;
+        }
         log.info("DailyDigestScheduler: Ứng dụng khởi động sẵn sàng. Kiểm tra bản tin sáng hôm nay...");
         CompletableFuture.runAsync(() -> {
             try {

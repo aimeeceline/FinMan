@@ -47,21 +47,19 @@ class NewsSentimentServiceTest {
 
     @BeforeEach
     void setUp() {
-        summaryRepository.deleteAll();
-        articleRepository.deleteAll();
-        sourceRepository.deleteAll();
-        categoryRepository.deleteAll();
+        summaryRepository.deleteAllInBatch();
+        articleRepository.deleteAllInBatch();
 
         objectMapper = new ObjectMapper();
         geminiConfig = new GeminiConfig();
         geminiConfig.setModel("gemini-2.5-flash");
 
-        vnExpressSource = sourceRepository.save(new NewsSource(
+        vnExpressSource = sourceRepository.findByCode("VNEXPRESS").orElseGet(() -> sourceRepository.saveAndFlush(new NewsSource(
                 "VNEXPRESS", "VnExpress Kinh Doanh", "https://vnexpress.net", "https://vnexpress.net/rss", true
-        ));
-        bankingCategory = categoryRepository.save(new NewsCategory(
+        )));
+        bankingCategory = categoryRepository.findByCode("BANKING").orElseGet(() -> categoryRepository.saveAndFlush(new NewsCategory(
                 "BANKING", "Ngân hàng & Lãi suất", "Thông tin ngân hàng và lãi suất", 1
-        ));
+        )));
     }
 
     @Test
@@ -166,6 +164,45 @@ class NewsSentimentServiceTest {
         assertThat(summary.getSentiment()).isEqualTo("NEGATIVE");
         assertThat(summary.getSentimentReason()).contains("[Dữ kiện bài báo - Fact]");
         assertThat(summary.getImpactAnalysis())
+                .contains("[Dữ kiện bài báo - Fact]")
+                .contains("[Nhận định AI - Opinion]");
+    }
+
+    @Test
+    @DisplayName("Bài viết đã có bản tóm tắt thô vẫn được phân tích tách bạch Fact/Opinion khi gọi analyzeAndCacheSentiment")
+    void testAnalyzeSentimentUpgradesExistingPlainSummaryWithFactAndOpinion() {
+        NewsArticle article = articleRepository.save(new NewsArticle(
+                vnExpressSource,
+                bankingCategory,
+                "FPT ký kết hợp đồng chuyển đổi số quy mô lớn tại Nhật Bản",
+                "hash_sentiment_upgrade_03",
+                "Doanh thu xuất khẩu phần mềm FPT tăng 25% so với cùng kỳ.",
+                "Chi tiết hợp đồng...",
+                "https://vnexpress.net/fpt-nhat-ban.html",
+                null,
+                "VnExpress",
+                Instant.now()
+        ));
+
+        // Giả lập bản tóm tắt trước đó từ NewsAiService (chưa có nhãn Fact / AI Opinion)
+        summaryRepository.saveAndFlush(new NewsSummary(
+                article,
+                "[\"Ý 1\",\"Ý 2\",\"Ý 3\"]",
+                "POSITIVE",
+                "Phân loại dựa trên diễn biến thông tin tài chính trong bài viết.",
+                "Tác động trực tiếp đến tâm lý nhà đầu tư và nhóm ngành liên quan.",
+                "FPT",
+                "#FPT",
+                "gemini-2.5-flash"
+        ));
+
+        NewsSentimentService sentimentService = new NewsSentimentService(
+                null, geminiConfig, articleRepository, summaryRepository, objectMapper
+        );
+
+        NewsSummary upgraded = sentimentService.analyzeAndCacheSentiment(article.getId());
+        assertThat(upgraded.getSentimentReason()).contains("[Dữ kiện bài báo - Fact]");
+        assertThat(upgraded.getImpactAnalysis())
                 .contains("[Dữ kiện bài báo - Fact]")
                 .contains("[Nhận định AI - Opinion]");
     }

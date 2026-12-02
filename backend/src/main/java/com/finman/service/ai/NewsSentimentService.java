@@ -14,7 +14,8 @@ import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.core.io.ClassPathResource;
 import org.springframework.stereotype.Service;
-import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.support.TransactionTemplate;
 
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
@@ -64,6 +65,9 @@ public class NewsSentimentService {
     private final NewsSummaryRepository summaryRepository;
     private final ObjectMapper objectMapper;
 
+    @Autowired(required = false)
+    private PlatformTransactionManager transactionManager;
+
     @Autowired
     public NewsSentimentService(GeminiClient geminiClient,
                                 GeminiConfig geminiConfig,
@@ -81,29 +85,44 @@ public class NewsSentimentService {
      * Phân tích sắc thái (POSITIVE, NEGATIVE, NEUTRAL), giải thích căn cứ,
      * phân định rõ Dữ kiện bài báo (Fact) vs Nhận định AI (Opinion), đối tượng hưởng lợi/rủi ro,
      * trích xuất mã cổ phiếu liên quan và lưu cache vào bảng news_summaries.
+     * Gọi Gemini AI bên ngoài transaction để không giữ kết nối CSDL trong lúc chờ phản hồi mạng.
      */
-    @Transactional
     public NewsSummary analyzeAndCacheSentiment(Long articleId) {
         if (articleId == null) {
             throw new IllegalArgumentException("ID bài viết không được để trống");
         }
 
         Optional<NewsSummary> existingOpt = summaryRepository.findByArticleId(articleId);
-        if (existingOpt.isPresent()) {
-            NewsSummary existing = existingOpt.get();
-            if (existing.getSentiment() != null && !existing.getSentiment().isBlank()
-                    && existing.getSentimentReason() != null && !existing.getSentimentReason().isBlank()
-                    && existing.getImpactAnalysis() != null && !existing.getImpactAnalysis().isBlank()) {
-                return existing;
-            }
+        if (existingOpt.isPresent() && isFactVsOpinionAnalyzed(existingOpt.get())) {
+            return existingOpt.get();
         }
 
         NewsArticle article = articleRepository.findById(articleId)
                 .orElseThrow(() -> new ResourceNotFoundException("Không tìm thấy bài viết với ID: " + articleId));
 
+        // Gọi AI bên ngoài transaction DB
         SentimentAnalysisResult result = analyzeArticleSentiment(article);
 
-        NewsSummary summary = existingOpt.orElseGet(NewsSummary::new);
+        if (transactionManager != null) {
+            TransactionTemplate txTemplate = new TransactionTemplate(transactionManager);
+            return txTemplate.execute(status -> persistSentimentResult(articleId, article, result));
+        }
+        return persistSentimentResult(articleId, article, result);
+    }
+
+    private boolean isFactVsOpinionAnalyzed(NewsSummary existing) {
+        if (existing == null || existing.getSentiment() == null || existing.getSentiment().isBlank()) {
+            return false;
+        }
+        String reason = existing.getSentimentReason();
+        String impact = existing.getImpactAnalysis();
+        boolean hasFactMarker = reason != null && (reason.contains("[Dữ kiện") || reason.contains("[Fact]"));
+        boolean hasOpinionMarker = impact != null && (impact.contains("[Nhận định AI") || impact.contains("[AI Opinion]"));
+        return hasFactMarker && hasOpinionMarker;
+    }
+
+    private NewsSummary persistSentimentResult(Long articleId, NewsArticle article, SentimentAnalysisResult result) {
+        NewsSummary summary = summaryRepository.findByArticleId(articleId).orElseGet(NewsSummary::new);
         summary.setArticle(article);
         if (summary.getBulletPoints() == null || summary.getBulletPoints().isBlank()) {
             summary.setBulletPoints(buildDefaultBulletsJson(article, result));

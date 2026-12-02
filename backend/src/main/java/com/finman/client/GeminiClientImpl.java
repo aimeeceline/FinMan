@@ -40,7 +40,7 @@ public class GeminiClientImpl implements GeminiClient {
 
         try {
             Map<String, Object> part = Map.of("text", prompt);
-            Map<String, Object> content = Map.of("parts", List.of(part));
+            Map<String, Object> content = Map.of("role", "user", "parts", List.of(part));
 
             Map<String, Object> generationConfig = new HashMap<>();
             generationConfig.put("temperature", 0.1);
@@ -53,15 +53,9 @@ public class GeminiClientImpl implements GeminiClient {
                     "generationConfig", generationConfig
             );
 
-            String uri = String.format("/models/%s:generateContent?key=%s",
-                    geminiConfig.getModel(), geminiConfig.getApiKey());
+            String uri = String.format("/models/%s:generateContent", geminiConfig.getModel());
 
-            String responseBody = geminiRestClient.post()
-                    .uri(uri)
-                    .contentType(MediaType.APPLICATION_JSON)
-                    .body(requestBody)
-                    .retrieve()
-                    .body(String.class);
+            String responseBody = executeWithRetry(uri, requestBody);
 
             if (responseBody == null || responseBody.isBlank()) {
                 throw new AppException("Hệ thống AI không trả về dữ liệu", HttpStatus.SERVICE_UNAVAILABLE, "AI_SERVICE_UNAVAILABLE");
@@ -96,6 +90,34 @@ public class GeminiClientImpl implements GeminiClient {
             throw new AppException("Hệ thống AI hiện đang bận hoặc gián đoạn kết nối. Vui lòng thử lại sau.",
                     HttpStatus.SERVICE_UNAVAILABLE, "AI_SERVICE_UNAVAILABLE");
         }
+    }
+
+    private String executeWithRetry(String uri, Map<String, Object> requestBody) {
+        int maxAttempts = 2;
+        for (int attempt = 1; attempt <= maxAttempts; attempt++) {
+            try {
+                return geminiRestClient.post()
+                        .uri(uri)
+                        .header("x-goog-api-key", geminiConfig.getApiKey())
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .body(requestBody)
+                        .retrieve()
+                        .body(String.class);
+            } catch (HttpStatusCodeException ex) {
+                if (ex.getStatusCode().value() == 429 && attempt < maxAttempts) {
+                    log.warn("Gemini API trả về 429 Too Many Requests (lần {}), thử lại sau 300ms...", attempt);
+                    try {
+                        Thread.sleep(300L * attempt);
+                    } catch (InterruptedException ie) {
+                        Thread.currentThread().interrupt();
+                        throw ex;
+                    }
+                    continue;
+                }
+                throw ex;
+            }
+        }
+        return null;
     }
 
     private String cleanJsonText(String text) {
